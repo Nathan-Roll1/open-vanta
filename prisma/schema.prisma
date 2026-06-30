@@ -1,0 +1,711 @@
+// OpenVanta — data model
+// Unified GRC schema covering frameworks, controls, automated monitoring,
+// evidence, policies, risk, vendors, assets/devices, people, access reviews,
+// audits, and GDPR records.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Identity & RBAC
+// ---------------------------------------------------------------------------
+
+enum Role {
+  ADMIN
+  CONTRIBUTOR
+  AUDITOR
+  EMPLOYEE
+}
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  name         String
+  passwordHash String
+  role         Role     @default(CONTRIBUTOR)
+  title        String?
+  createdAt    DateTime @default(now())
+
+  ownedControls Control[] @relation("ControlOwner")
+  ownedRisks    Risk[]    @relation("RiskOwner")
+  ownedVendors  Vendor[]  @relation("VendorOwner")
+  tasks         Task[]    @relation("TaskAssignee")
+  employee      Employee?
+}
+
+// ---------------------------------------------------------------------------
+// Frameworks & Controls
+// ---------------------------------------------------------------------------
+
+enum ControlStatus {
+  OK
+  AT_RISK
+  FAILING
+  NOT_APPLICABLE
+  PENDING
+}
+
+model Framework {
+  id          String    @id @default(cuid())
+  key         String    @unique // e.g. "soc2", "gdpr"
+  name        String
+  description String
+  version     String?
+  controls    Control[]
+  audits      Audit[]
+  createdAt   DateTime  @default(now())
+}
+
+model Control {
+  id          String        @id @default(cuid())
+  frameworkId String
+  framework   Framework     @relation(fields: [frameworkId], references: [id], onDelete: Cascade)
+  code        String // e.g. "CC1.1", "A1.2", "GDPR-Art30"
+  category    String // e.g. "Control Environment", "Availability"
+  title       String
+  description String
+  pointsOfFocus String?
+  status      ControlStatus @default(PENDING)
+  ownerId     String?
+  owner       User?         @relation("ControlOwner", fields: [ownerId], references: [id])
+
+  tests         Test[]
+  evidenceLinks EvidenceLink[]
+  findings      Finding[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([frameworkId, code])
+}
+
+// ---------------------------------------------------------------------------
+// Integrations & continuous monitoring
+// ---------------------------------------------------------------------------
+
+enum IntegrationCategory {
+  CLOUD
+  IDENTITY
+  SOURCE_CONTROL
+  MDM
+  HRIS
+  TICKETING
+}
+
+enum ConnectionStatus {
+  CONNECTED
+  DISCONNECTED
+  ERROR
+}
+
+model Integration {
+  id          String              @id @default(cuid())
+  key         String              @unique // "aws", "github", "okta", ...
+  name        String
+  category    IntegrationCategory
+  description String
+  status      ConnectionStatus    @default(DISCONNECTED)
+  lastSyncAt  DateTime?
+  tests       Test[]
+  assets      Asset[]
+  createdAt   DateTime            @default(now())
+}
+
+enum TestStatus {
+  PASS
+  FAIL
+  ERROR
+  NOT_RUN
+}
+
+model Test {
+  id            String   @id @default(cuid())
+  key           String   @unique // "aws-s3-no-public", ...
+  name          String
+  description   String
+  remediation   String?
+  category      String // grouping label
+  integrationId String?
+  integration   Integration? @relation(fields: [integrationId], references: [id])
+  controlId     String?
+  control       Control?     @relation(fields: [controlId], references: [id])
+  status        TestStatus   @default(NOT_RUN)
+  lastRunAt     DateTime?
+  intervalHours Int          @default(24)
+  results       TestResult[]
+  createdAt     DateTime     @default(now())
+}
+
+model TestResult {
+  id        String     @id @default(cuid())
+  testId    String
+  test      Test       @relation(fields: [testId], references: [id], onDelete: Cascade)
+  status    TestStatus
+  detail    String?
+  passCount Int        @default(0)
+  failCount Int        @default(0)
+  createdAt DateTime   @default(now())
+}
+
+// ---------------------------------------------------------------------------
+// Evidence
+// ---------------------------------------------------------------------------
+
+enum EvidenceType {
+  DOCUMENT
+  SCREENSHOT
+  CONFIG_EXPORT
+  LOG
+  TICKET
+  ATTESTATION
+}
+
+model Evidence {
+  id          String         @id @default(cuid())
+  name        String
+  type        EvidenceType
+  description String?
+  url         String?
+  collectedAt DateTime       @default(now())
+  expiresAt   DateTime?
+  links       EvidenceLink[]
+}
+
+model EvidenceLink {
+  id         String   @id @default(cuid())
+  evidenceId String
+  evidence   Evidence @relation(fields: [evidenceId], references: [id], onDelete: Cascade)
+  controlId  String
+  control    Control  @relation(fields: [controlId], references: [id], onDelete: Cascade)
+
+  @@unique([evidenceId, controlId])
+}
+
+// ---------------------------------------------------------------------------
+// Policies
+// ---------------------------------------------------------------------------
+
+enum PolicyStatus {
+  DRAFT
+  IN_REVIEW
+  APPROVED
+  PUBLISHED
+  ARCHIVED
+}
+
+model Policy {
+  id              String                  @id @default(cuid())
+  key             String                  @unique
+  name            String
+  category        String
+  status          PolicyStatus            @default(DRAFT)
+  summary         String
+  content         String // markdown body
+  version         String                  @default("1.0")
+  ownerName       String?
+  approvedAt      DateTime?
+  reviewDueAt     DateTime?
+  acknowledgements PolicyAcknowledgement[]
+  createdAt       DateTime                @default(now())
+  updatedAt       DateTime                @updatedAt
+}
+
+model PolicyAcknowledgement {
+  id          String    @id @default(cuid())
+  policyId    String
+  policy      Policy    @relation(fields: [policyId], references: [id], onDelete: Cascade)
+  employeeId  String
+  employee    Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  acknowledgedAt DateTime?
+
+  @@unique([policyId, employeeId])
+}
+
+// ---------------------------------------------------------------------------
+// Risk register
+// ---------------------------------------------------------------------------
+
+enum RiskStatus {
+  IDENTIFIED
+  ASSESSED
+  MITIGATING
+  ACCEPTED
+  CLOSED
+}
+
+enum RiskTreatment {
+  MITIGATE
+  ACCEPT
+  TRANSFER
+  AVOID
+}
+
+model Risk {
+  id          String        @id @default(cuid())
+  refId       String        @unique // "R-001"
+  title       String
+  description String
+  category    String
+  likelihood  Int // 1-5
+  impact      Int // 1-5
+  status      RiskStatus    @default(IDENTIFIED)
+  treatment   RiskTreatment @default(MITIGATE)
+  ownerId     String?
+  owner       User?         @relation("RiskOwner", fields: [ownerId], references: [id])
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+}
+
+// ---------------------------------------------------------------------------
+// Vendors / third-party risk
+// ---------------------------------------------------------------------------
+
+enum RiskTier {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+enum VendorStatus {
+  PROSPECTIVE
+  ACTIVE
+  OFFBOARDED
+}
+
+model Vendor {
+  id            String        @id @default(cuid())
+  name          String
+  category      String
+  status        VendorStatus  @default(ACTIVE)
+  dataAccessed  String // description of data the vendor processes
+  handlesPii    Boolean       @default(false)
+  isSubprocessor Boolean      @default(false)
+  riskTier      RiskTier      @default(LOW)
+  hasSoc2       Boolean       @default(false)
+  dpaSigned     Boolean       @default(false)
+  ownerId       String?
+  owner         User?         @relation("VendorOwner", fields: [ownerId], references: [id])
+  lastReviewAt  DateTime?
+  nextReviewAt  DateTime?
+  reviews       VendorReview[]
+  createdAt     DateTime      @default(now())
+}
+
+model VendorReview {
+  id        String   @id @default(cuid())
+  vendorId  String
+  vendor    Vendor   @relation(fields: [vendorId], references: [id], onDelete: Cascade)
+  reviewer  String
+  riskTier  RiskTier
+  notes     String?
+  reviewedAt DateTime @default(now())
+}
+
+// ---------------------------------------------------------------------------
+// Assets & devices
+// ---------------------------------------------------------------------------
+
+enum AssetType {
+  LAPTOP
+  MOBILE
+  SERVER
+  CLOUD_RESOURCE
+  SAAS_APP
+  REPOSITORY
+  DATASTORE
+}
+
+model Asset {
+  id            String       @id @default(cuid())
+  name          String
+  type          AssetType
+  identifier    String? // ARN, hostname, serial
+  integrationId String?
+  integration   Integration? @relation(fields: [integrationId], references: [id])
+  ownerEmail    String?
+  device        Device?
+  createdAt     DateTime     @default(now())
+}
+
+model Device {
+  id              String   @id @default(cuid())
+  assetId         String   @unique
+  asset           Asset    @relation(fields: [assetId], references: [id], onDelete: Cascade)
+  os              String
+  osVersion       String?
+  encrypted       Boolean  @default(false)
+  screenLock      Boolean  @default(false)
+  antivirus       Boolean  @default(false)
+  firewall        Boolean  @default(false)
+  passwordSet     Boolean  @default(false)
+  autoUpdates     Boolean  @default(false)
+  mdmEnrolled     Boolean  @default(false)
+  lastCheckAt     DateTime?
+  assignedToEmail String?
+}
+
+// ---------------------------------------------------------------------------
+// People / HR
+// ---------------------------------------------------------------------------
+
+enum EmploymentStatus {
+  ACTIVE
+  ONBOARDING
+  OFFBOARDED
+}
+
+model Employee {
+  id               String    @id @default(cuid())
+  name             String
+  email            String    @unique
+  jobTitle         String
+  department       String
+  startDate        DateTime
+  endDate          DateTime?
+  status           EmploymentStatus @default(ACTIVE)
+  backgroundCheck  Boolean   @default(false)
+  ndaSigned        Boolean   @default(false)
+  securityTraining Boolean   @default(false)
+  trainingDueAt    DateTime?
+
+  userId           String?   @unique
+  user             User?     @relation(fields: [userId], references: [id])
+
+  acknowledgements PolicyAcknowledgement[]
+  accounts         Account[]
+  jmlTasks         OnboardingTask[]
+  createdAt        DateTime  @default(now())
+}
+
+// ---------------------------------------------------------------------------
+// Access reviews
+// ---------------------------------------------------------------------------
+
+enum AccessReviewStatus {
+  OPEN
+  COMPLETED
+}
+
+enum AccessDecision {
+  PENDING
+  KEEP
+  REVOKE
+}
+
+model AccessReview {
+  id          String             @id @default(cuid())
+  name        String
+  system      String
+  status      AccessReviewStatus @default(OPEN)
+  dueAt       DateTime?
+  completedAt DateTime?
+  items       AccessReviewItem[]
+  createdAt   DateTime           @default(now())
+}
+
+model AccessReviewItem {
+  id        String         @id @default(cuid())
+  reviewId  String
+  review    AccessReview   @relation(fields: [reviewId], references: [id], onDelete: Cascade)
+  accountId String?
+  account   Account?       @relation(fields: [accountId], references: [id])
+  subject   String // who has access
+  roleName  String
+  decision  AccessDecision @default(PENDING)
+  note      String?
+}
+
+model Account {
+  id          String   @id @default(cuid())
+  system      String // "GitHub", "AWS", ...
+  username    String
+  roleName    String
+  employeeId  String?
+  employee    Employee? @relation(fields: [employeeId], references: [id])
+  active      Boolean  @default(true)
+  reviewItems AccessReviewItem[]
+  createdAt   DateTime @default(now())
+}
+
+// ---------------------------------------------------------------------------
+// Audits
+// ---------------------------------------------------------------------------
+
+enum AuditType {
+  TYPE_I
+  TYPE_II
+}
+
+enum AuditStatus {
+  PLANNED
+  IN_PROGRESS
+  COMPLETED
+}
+
+model Audit {
+  id          String      @id @default(cuid())
+  name        String
+  frameworkId String
+  framework   Framework   @relation(fields: [frameworkId], references: [id])
+  type        AuditType   @default(TYPE_II)
+  status      AuditStatus @default(PLANNED)
+  auditor     String?
+  periodStart DateTime?
+  periodEnd   DateTime?
+  findings    Finding[]
+  createdAt   DateTime    @default(now())
+}
+
+enum FindingSeverity {
+  LOW
+  MEDIUM
+  HIGH
+}
+
+enum FindingStatus {
+  OPEN
+  REMEDIATING
+  RESOLVED
+}
+
+model Finding {
+  id        String          @id @default(cuid())
+  auditId   String
+  audit     Audit           @relation(fields: [auditId], references: [id], onDelete: Cascade)
+  controlId String?
+  control   Control?        @relation(fields: [controlId], references: [id])
+  title     String
+  detail    String
+  severity  FindingSeverity @default(MEDIUM)
+  status    FindingStatus   @default(OPEN)
+  createdAt DateTime        @default(now())
+}
+
+// ---------------------------------------------------------------------------
+// GDPR records
+// ---------------------------------------------------------------------------
+
+enum LawfulBasis {
+  CONSENT
+  CONTRACT
+  LEGAL_OBLIGATION
+  VITAL_INTERESTS
+  PUBLIC_TASK
+  LEGITIMATE_INTERESTS
+}
+
+model ProcessingActivity {
+  id              String      @id @default(cuid())
+  name            String
+  purpose         String
+  dataCategories  String
+  dataSubjects    String
+  lawfulBasis     LawfulBasis
+  retentionPeriod String
+  recipients      String?
+  transfersOutsideEea Boolean @default(false)
+  transferMechanism String?
+  dpias           Dpia[]
+  createdAt       DateTime    @default(now())
+}
+
+enum DsarType {
+  ACCESS
+  ERASURE
+  RECTIFICATION
+  PORTABILITY
+  OBJECTION
+  RESTRICTION
+}
+
+enum DsarStatus {
+  RECEIVED
+  IN_PROGRESS
+  COMPLETED
+  REJECTED
+}
+
+model DataSubjectRequest {
+  id           String     @id @default(cuid())
+  refId        String     @unique
+  requesterName String
+  requesterEmail String
+  type         DsarType
+  status       DsarStatus @default(RECEIVED)
+  receivedAt   DateTime   @default(now())
+  dueAt        DateTime
+  completedAt  DateTime?
+  notes        String?
+}
+
+enum BreachStatus {
+  OPEN
+  CONTAINED
+  CLOSED
+}
+
+model Breach {
+  id              String       @id @default(cuid())
+  refId           String       @unique
+  title           String
+  description     String
+  detectedAt      DateTime
+  status          BreachStatus @default(OPEN)
+  affectedRecords Int          @default(0)
+  authorityNotified Boolean    @default(false)
+  authorityNotifiedAt DateTime?
+  subjectsNotified Boolean     @default(false)
+  createdAt       DateTime     @default(now())
+}
+
+// ---------------------------------------------------------------------------
+// Generic tasks
+// ---------------------------------------------------------------------------
+
+enum TaskStatus {
+  TODO
+  IN_PROGRESS
+  DONE
+}
+
+model Task {
+  id          String     @id @default(cuid())
+  title       String
+  description String?
+  status      TaskStatus @default(TODO)
+  dueAt       DateTime?
+  assigneeId  String?
+  assignee    User?      @relation("TaskAssignee", fields: [assigneeId], references: [id])
+  relatedType String?
+  relatedId   String?
+  createdAt   DateTime   @default(now())
+}
+
+// ---------------------------------------------------------------------------
+// Trust Center (public shareable security posture page)
+// ---------------------------------------------------------------------------
+
+model TrustProfile {
+  id            String   @id @default(cuid())
+  slug          String   @unique @default("acme")
+  companyName   String
+  headline      String
+  description   String
+  contactEmail  String?
+  statusPageUrl String?
+  published     Boolean  @default(true)
+  faqs          TrustFaq[]
+  updatedAt     DateTime @updatedAt
+  createdAt     DateTime @default(now())
+}
+
+model TrustFaq {
+  id        String       @id @default(cuid())
+  profileId String
+  profile   TrustProfile @relation(fields: [profileId], references: [id], onDelete: Cascade)
+  question  String
+  answer    String
+  order     Int          @default(0)
+}
+
+// ---------------------------------------------------------------------------
+// Security questionnaire automation
+// ---------------------------------------------------------------------------
+
+enum QuestionnaireStatus {
+  DRAFT
+  IN_PROGRESS
+  SUBMITTED
+}
+
+// Reusable answer library — the source for auto-filling inbound questionnaires.
+model AnswerLibraryEntry {
+  id        String   @id @default(cuid())
+  category  String
+  question  String
+  answer    String
+  keywords  String? // space-separated terms used for matching
+  updatedAt DateTime @updatedAt
+  createdAt DateTime @default(now())
+}
+
+model SecurityQuestionnaire {
+  id          String              @id @default(cuid())
+  name        String
+  requester   String // prospect / customer asking
+  dueAt       DateTime?
+  status      QuestionnaireStatus @default(DRAFT)
+  items       QuestionnaireItem[]
+  createdAt   DateTime            @default(now())
+}
+
+model QuestionnaireItem {
+  id              String                @id @default(cuid())
+  questionnaireId String
+  questionnaire   SecurityQuestionnaire @relation(fields: [questionnaireId], references: [id], onDelete: Cascade)
+  order           Int                   @default(0)
+  question        String
+  answer          String?
+  answered        Boolean               @default(false)
+  autoFilled      Boolean               @default(false) // suggested from the answer library
+  libraryEntryId  String?
+}
+
+// ---------------------------------------------------------------------------
+// GDPR — Data Protection Impact Assessments
+// ---------------------------------------------------------------------------
+
+enum DpiaStatus {
+  DRAFT
+  IN_REVIEW
+  APPROVED
+  REJECTED
+}
+
+model Dpia {
+  id                  String              @id @default(cuid())
+  refId               String              @unique // "DPIA-2026-001"
+  name                String
+  description         String
+  processingActivityId String?
+  processingActivity  ProcessingActivity? @relation(fields: [processingActivityId], references: [id])
+  status              DpiaStatus          @default(DRAFT)
+  necessity           String // necessity & proportionality assessment
+  inherentLikelihood  Int                 @default(3) // 1-5
+  inherentImpact      Int                 @default(3) // 1-5
+  safeguards          String // mitigating measures
+  residualLikelihood  Int                 @default(2) // 1-5 after safeguards
+  residualImpact      Int                 @default(2) // 1-5 after safeguards
+  dpoReviewer         String?
+  reviewedAt          DateTime?
+  createdAt           DateTime            @default(now())
+  updatedAt           DateTime            @updatedAt
+}
+
+// ---------------------------------------------------------------------------
+// Personnel onboarding / offboarding checklists (JML automation)
+// ---------------------------------------------------------------------------
+
+enum JmlKind {
+  ONBOARDING
+  OFFBOARDING
+}
+
+model OnboardingTask {
+  id         String    @id @default(cuid())
+  employeeId String
+  employee   Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  kind       JmlKind   @default(ONBOARDING)
+  title      String
+  order      Int       @default(0)
+  done       Boolean   @default(false)
+  dueAt      DateTime?
+  completedAt DateTime?
+}
